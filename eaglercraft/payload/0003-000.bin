@@ -2,22 +2,158 @@
 // Route its built-in Java relay endpoint to this deployment's fixed backend.
 // Other WebSocket uses retain the native constructor and behavior.
 (() => {
+  // Persist Eagler's profile and settings. Its page storage is cleared on
+  // navigation, so saved values live in the browser-account IndexedDB store.
+  const STORE = "gn-profile-store";
+  const SETTING_PREFIX = "eagler-setting.";
+  const isB64 = value => typeof value === "string" && value.length > 0 && value.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(value);
+  const plain = value => { try { return new TextDecoder().decode(Uint8Array.from(atob(value), c => c.charCodeAt(0))); } catch (_) { return ""; } };
+  const validProfileName = name => /^[A-Za-z0-9_]{3,16}$/.test(name) && !/^Guest_\d+$/.test(name);
+  const storageKey = key => String(key).replace(/^_eaglercraftX\./, "");
+  const settings = new Map();
+  let remembered = null;
+  let storePromise;
+
+  function openStore() {
+    if (storePromise) return storePromise;
+    storePromise = new Promise(resolve => {
+      try {
+        const request = indexedDB.open(STORE, 1);
+        request.onupgradeneeded = () => {
+          if (!request.result.objectStoreNames.contains("kv")) request.result.createObjectStore("kv");
+        };
+        request.onsuccess = () => {
+          request.result.onversionchange = () => {
+            request.result.close();
+            storePromise = null;
+          };
+          resolve(request.result);
+        };
+        request.onerror = () => { storePromise = null; resolve(null); };
+      } catch (_) { storePromise = null; resolve(null); }
+    });
+    return storePromise;
+  }
+  function loadSavedState() {
+    return openStore().then(db => new Promise(resolve => {
+      if (!db) { resolve(); return; }
+      let finished = false;
+      const done = () => { if (!finished) { finished = true; resolve(); } };
+      try {
+        const transaction = db.transaction("kv", "readonly");
+        const cursor = transaction.objectStore("kv").openCursor();
+        cursor.onsuccess = () => {
+          const row = cursor.result;
+          if (!row) { done(); return; }
+          if (typeof row.key === "string" && typeof row.value === "string") {
+            if (row.key === "username" && isB64(row.value)) {
+              const name = plain(row.value).trim();
+              if (validProfileName(name)) {
+                remembered = row.value;
+                window.season2SetProfileName?.(name);
+              }
+            } else if (row.key.startsWith(SETTING_PREFIX)) {
+              settings.set(row.key.slice(SETTING_PREFIX.length), row.value);
+            }
+          }
+          row.continue();
+        };
+        cursor.onerror = done;
+        transaction.onabort = done;
+        transaction.onerror = done;
+      } catch (_) { done(); }
+    })).catch(() => {});
+  }
+  function writeValue(key, value) {
+    openStore().then(db => {
+      if (!db) return;
+      try { db.transaction("kv", "readwrite").objectStore("kv").put(value, key); } catch (_) {}
+    });
+  }
+  window.season2SettingsReady = loadSavedState();
+
+  function saveEaglerValue(key, data) {
+    const normalized = storageKey(key);
+    if (normalized === "username") {
+      if (!isB64(data)) return;
+      const name = plain(data).trim();
+      if (!validProfileName(name)) return;
+      remembered = data;
+      settings.set(normalized, data);
+      window.season2SetProfileName?.(name);
+      writeValue("username", data);
+      writeValue(SETTING_PREFIX + normalized, data);
+      return;
+    }
+    if (typeof data !== "string") return;
+    settings.set(normalized, data);
+    writeValue(SETTING_PREFIX + normalized, data);
+  }
+
+  let optsValue;
+  Object.defineProperty(window, "eaglercraftXOpts", {
+    configurable: true,
+    get() { return optsValue; },
+    set(value) {
+      optsValue = value;
+      if (!value || typeof value !== "object") return;
+      const old = value.hooks || {};
+      value.hooks = {
+        ...old,
+        localStorageSaved: function (key, data) {
+          saveEaglerValue(key, data);
+          if (typeof old.localStorageSaved === "function") old.localStorageSaved(key, data);
+        },
+        localStorageLoaded: function (key) {
+          const normalized = storageKey(key);
+          if (normalized === "username" && remembered) return remembered;
+          if (typeof old.localStorageLoaded === "function") {
+            try {
+              const value = old.localStorageLoaded(key);
+              if (value != null) return value;
+            } catch (_) {}
+          }
+          return settings.has(normalized) ? settings.get(normalized) : null;
+        }
+      };
+    }
+  });
   // browser-account.js shows the username banner only in Eagler.
   window.season2EaglerHints = true;
+
+  // Force the relay transport. This server is a vanilla TCP Minecraft server;
+  // port 25565 is not a WSS/EaglerX endpoint, so "direct EaglerX" always drops
+  // with close code 1006. The URL param is the client's transport switch.
+  try {
+    const here = new URL(location.href);
+    if (here.searchParams.get('transport') !== 'relay') {
+      here.searchParams.set('transport', 'relay');
+      history.replaceState(null, '', here);
+    }
+  } catch (_) {}
+
+  const RELAY = 'wss://craft.run.place/wss/minecraft';
+  const TARGET = 'craft.run.place:25565';
+  const isOurHost = host => host === 'craft.run.place' || host === 'kn0tzer.work.gd';
+  const isRelayURL = url => url.hostname === 'craft.run.place' && url.pathname.indexOf('/wss/') === 0;
+
   // The Java relay manager reads its own saved list, independently of XOpts.relays.
   // Add the local relay at runtime while preserving the user's other saved relays.
   window.season2RelaySettings = key => {
     if (!key.endsWith('.relay.list.v3')) return null;
     let saved = [];
-    try { const value = JSON.parse(atob(localStorage.getItem(key) || '')); if (Array.isArray(value)) saved = value; } catch {}
-    const own = {name:'Season 2',address:'wss://craft.run.place/wss/minecraft',capability:'multiplayer',detected:'multiplayer',private:false};
+    try {
+      const value = JSON.parse(atob(localStorage.getItem(key) || settings.get(storageKey(key)) || ''));
+      if (Array.isArray(value)) saved = value;
+    } catch {}
+    const own = {name:'Season 2',address:RELAY,capability:'multiplayer',detected:'multiplayer',private:false};
     const profiles = [own, ...saved.filter(p => p.address !== own.address)];
     const bytes = new TextEncoder().encode(JSON.stringify(profiles));
     return btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''));
   };
   // The multiplayer list ignores eaglercraftXOpts.servers and reads servers.dat from the worlds
   // IndexedDB filesystem, falling back to a built-in ArchMC entry. Put Season 2 at the top on each load.
-  window.season2ServerEntry = {name: 'Season 2', ip: 'craft.run.place:25565'};
+  window.season2ServerEntry = {name: 'Season 2', ip: TARGET};
   window.season2AddServer = bytes => {
     const {name, ip} = window.season2ServerEntry, encoder = new TextEncoder();
     const string = (tag, key, value) => {
@@ -75,16 +211,32 @@
       store.transaction.oncomplete = () => db.close();
     };
   } catch (_) {}
+
   const NativeWebSocket = window.WebSocket;
   window.WebSocket = new Proxy(NativeWebSocket, {
     construct(Target, args, newTarget) {
       let url;
       try { url = new URL(String(args[0])); } catch (_) {}
-      if (url?.hostname === 'relay.eaglercraft.net' && url.pathname === '/minecraft') {
-        url.protocol = 'wss:';
-        url.host = 'craft.run.place';
-        url.pathname = '/wss/minecraft';
-        args[0] = url.href;
+      if (url) {
+        // Built-in public Java relay endpoint -> this deployment's relay.
+        if (url.hostname === 'relay.eaglercraft.net') {
+          url.protocol = 'wss:';
+          url.host = 'craft.run.place';
+          url.pathname = '/wss/minecraft';
+          args[0] = url.href;
+        }
+        // Safety net: a direct EaglerX connection to this host targets the raw
+        // Minecraft TCP port, which cannot answer a WebSocket upgrade. Send it
+        // through the WS->TCP relay instead, keeping any target the client chose.
+        else if (isOurHost(url.hostname) && !isRelayURL(url)) {
+          const target = url.searchParams.get('target') || TARGET;
+          url.protocol = 'wss:';
+          url.host = 'craft.run.place';
+          url.pathname = '/wss/minecraft';
+          url.search = '';
+          url.searchParams.set('target', target);
+          args[0] = url.href;
+        }
       }
       return Reflect.construct(Target, args, newTarget);
     }

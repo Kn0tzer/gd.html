@@ -809,6 +809,10 @@ var TeaVM=TeaVM||{};TeaVM.wasmGC=TeaVM.wasmGC||(()=>{let n=new Map;let e=null;le
 	<script type="module">
 		(async () => {
 			try {
+				await Promise.all([
+					window.season2IdentityReady || Promise.resolve(),
+					window.season2SettingsReady || Promise.resolve()
+				]);
 				await window.__eagPrepareInlineAssets();
 				// Compile once so worker instances can reuse the module.
 				let tv;
