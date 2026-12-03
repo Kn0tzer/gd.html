@@ -1,11 +1,12 @@
 /* Shared password prompt for both browser clients. Credentials stay in this live socket only. */
 (() => {
   const NativeWebSocket = window.WebSocket;
-  let dialog, form, nameHint, nameDialog, activeSocket, currentState, pending = false, connected = false, pendingPassword = null;
+  let dialog, form, nameHint, nameDialog, nameEditButton, activeSocket, currentState, pending = false, connected = false, pendingPassword = null;
 
   // The browser has to send the server password on every join, so remember it
   // per (case-insensitive) username and replay it when the server asks again.
   const STORE = "gn-profile-store";
+  const NAME_PROMPT_KEY = "name-prompted.v1.";
   const credentials = Object.create(null);
   const namePrompted = Object.create(null);
   let profileName = null;
@@ -44,6 +45,8 @@
               } catch (_) {}
             } else if (key.startsWith("password.")) {
               credentials[key.slice(9).toLowerCase()] = value;
+            } else if (key.startsWith(NAME_PROMPT_KEY) && value === "1") {
+              namePrompted[key.slice(NAME_PROMPT_KEY.length).toLowerCase()] = true;
             }
           }
           row.continue();
@@ -178,20 +181,84 @@
     namePrompted[user.toLowerCase()] = true;
   }
 
+  function rememberNamePrompted(user) {
+    if (!user) return Promise.resolve(false);
+    const key = NAME_PROMPT_KEY + user.toLowerCase();
+    markNamePrompted(user);
+    return openStore().then(db => new Promise(resolve => {
+      if (!db) { resolve(false); return; }
+      let finished = false;
+      const done = value => {
+        if (finished) return;
+        finished = true;
+        db.close();
+        resolve(value);
+      };
+      try {
+        const transaction = db.transaction("kv", "readwrite");
+        transaction.objectStore("kv").put("1", key);
+        transaction.oncomplete = () => done(true);
+        transaction.onabort = () => done(false);
+        transaction.onerror = () => done(false);
+      } catch (_) { done(false); }
+    }));
+  }
+
+  async function loadNameEntry(user) {
+    const response = await fetch('/play/api/names', {cache: 'no-store'});
+    if (!response.ok) throw new Error('profile lookup failed (' + response.status + ')');
+    const data = await response.json();
+    return data && typeof data === 'object' ? data[user.toLowerCase()] || null : null;
+  }
+
+  function setupNameEditButton() {
+    if (nameEditButton || !document.body) return;
+    const style = document.createElement('style');
+    style.textContent = `
+      #browser-name-edit { position:fixed; top:12px; right:12px; z-index:2147483647; min-height:44px; padding:8px 12px;
+        border:1px solid #666; border-radius:6px; background:rgb(30 30 30 / 92%); color:#fff;
+        font:600 13px system-ui,sans-serif; cursor:pointer; touch-action:manipulation; }
+      #browser-name-edit:hover { background:#333; }
+      #browser-name-edit:focus-visible { outline:2px solid #8fd16f; outline-offset:2px; }
+      #browser-name-edit:disabled { opacity:.65; cursor:wait; }
+    `;
+    document.head.append(style);
+    nameEditButton = document.createElement('button');
+    nameEditButton.id = 'browser-name-edit';
+    nameEditButton.type = 'button';
+    nameEditButton.textContent = 'Name profile';
+    nameEditButton.addEventListener('click', async () => {
+      const user = detectUsername();
+      if (!user) return;
+      nameEditButton.disabled = true;
+      try {
+        showNameDialog(user, await loadNameEntry(user), true);
+      } catch (error) {
+        showNameDialog(user, null, true);
+        document.getElementById('browser-name-message').textContent = 'Could not load the saved profile: ' + error.message;
+      } finally {
+        nameEditButton.disabled = false;
+      }
+    });
+    document.body.append(nameEditButton);
+  }
+
   function setupNameDialog() {
     if (nameDialog) return;
     const style = document.createElement('style');
     style.textContent = `
       #browser-name-dialog { color-scheme:dark; color:#e8e8e8; background:#1e1e1e; border:1px solid #444;
         border-radius:8px; padding:20px; box-sizing:border-box; width:min(460px,calc(100% - 24px));
+        max-height:calc(100dvh - 24px); overflow:auto; overscroll-behavior:contain;
         font:15px/1.45 system-ui,sans-serif; box-shadow:0 12px 40px rgb(0 0 0 / 50%); }
       #browser-name-dialog::backdrop { background:rgb(0 0 0 / 60%); }
       #browser-name-dialog p { margin:0 0 14px; }
       #browser-name-dialog code { color:#b7e88f; }
-      #browser-name-dialog input { box-sizing:border-box; width:100%; height:42px; padding:0 12px; border:1px solid #555;
+      #browser-name-dialog input { box-sizing:border-box; width:100%; height:44px; padding:0 12px; border:1px solid #555;
         border-radius:6px; background:#111; color:#fff; font:inherit; }
-      #browser-name-dialog button { height:42px; margin-top:10px; border:0; border-radius:6px;
-        background:#3c8527; color:#fff; font:600 15px system-ui,sans-serif; cursor:pointer; }
+      #browser-name-dialog button { min-height:44px; margin-top:10px; border:0; border-radius:6px; padding:0 14px;
+        background:#3c8527; color:#fff; font:600 15px system-ui,sans-serif; cursor:pointer; touch-action:manipulation; }
+      #browser-name-dialog :focus-visible { outline:2px solid #8fd16f; outline-offset:2px; }
       #browser-name-dialog button.skip { background:transparent; border:1px solid #666; margin-left:8px; }
       #browser-name-message { color:#ff9f8a; margin:10px 0 0; }
       #browser-name-message:empty { display:none; }
@@ -199,9 +266,10 @@
     document.head.append(style);
     nameDialog = document.createElement('dialog');
     nameDialog.id = 'browser-name-dialog';
+    nameDialog.setAttribute('aria-labelledby', 'browser-name-intro');
     nameDialog.innerHTML = `<form id="browser-name-form">
       <p id="browser-name-intro"></p>
-      <input id="browser-name-input" maxlength="500" required placeholder="Your name and a short description" aria-label="Your name and description">
+      <input id="browser-name-input" name="description" maxlength="500" autocomplete="off" required placeholder="Your name and a short description" aria-label="Your name and description">
       <p id="browser-name-message" role="status" aria-live="polite"></p>
       <button type="submit" id="browser-name-save">Save</button>
       <button type="button" class="skip" id="browser-name-skip">Not now</button>
@@ -214,6 +282,10 @@
       if (!user) return;
       const description = input.value.trim();
       if (!description) return;
+      const saveButton = document.getElementById('browser-name-save');
+      const label = saveButton.textContent;
+      saveButton.disabled = true;
+      saveButton.textContent = 'Saving…';
       try {
         const response = await fetch('/play/api/names', {
           method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -221,49 +293,76 @@
         });
         const result = await response.json();
         if (!result.ok) throw new Error(result.error || 'save failed');
-        markNamePrompted(user);
+        await rememberNamePrompted(user);
         nameDialog.close();
       } catch (error) {
         document.getElementById('browser-name-message').textContent = 'Could not save: ' + error.message;
+      } finally {
+        saveButton.disabled = false;
+        saveButton.textContent = label;
       }
     });
-    document.getElementById('browser-name-skip').addEventListener('click', () => nameDialog.close());
+    document.getElementById('browser-name-skip').addEventListener('click', async () => {
+      await rememberNamePrompted(detectUsername());
+      nameDialog.close();
+    });
     for (const name of ['keydown','keyup','keypress','mousedown','mouseup','pointerdown','pointerup']) {
       window.addEventListener(name, event => { if (nameDialog.open) event.stopImmediatePropagation(); }, true);
     }
   }
 
+  let nameCheckPending = false, nameRetryCount = 0, nameRetryTimer = null;
   async function maybeAskName() {
-    const user = detectUsername();
-    if (!user || namePrompted[user.toLowerCase()]) return;
+    if (nameCheckPending) return;
+    nameCheckPending = true;
     try {
-      const response = await fetch('/play/names.json', {cache: 'no-store'});
-      if (response.ok) {
-        const data = await response.json();
-        if (data && data[user.toLowerCase()]) { markNamePrompted(user); return; }
+      await Promise.all([window.season2IdentityReady, window.season2SettingsReady]);
+      const user = detectUsername();
+      if (!user) {
+        if (nameRetryCount < 20 && !nameRetryTimer) {
+          nameRetryCount++;
+          nameRetryTimer = setTimeout(() => {
+            nameRetryTimer = null;
+            maybeAskName();
+          }, 500);
+        }
+        return;
       }
-    } catch (_) {}
-    if (!dialog || !dialog.open) {
+      nameRetryCount = 0;
+      setupNameEditButton();
+      if (namePrompted[user.toLowerCase()]) return;
+      let existing = null;
+      try { existing = await loadNameEntry(user); } catch (_) {}
       // Wait until the password prompt has closed so the two dialogs do not stack.
-      const wait = () => { if (dialog && dialog.open) { setTimeout(wait, 300); return; } showNameDialog(user); };
+      const wait = () => {
+        if (dialog && dialog.open) { setTimeout(wait, 300); return; }
+        showNameDialog(user, existing);
+      };
       wait();
-      return;
+    } finally {
+      nameCheckPending = false;
     }
-    showNameDialog(user);
   }
 
-  function showNameDialog(user) {
-    if (namePrompted[user.toLowerCase()]) return;
+  function showNameDialog(user, existing = null, force = false) {
+    if (!user || (!force && namePrompted[user.toLowerCase()])) return;
     markNamePrompted(user);
     setupNameDialog();
     const example = user.toLowerCase() === 'kn0tzer'
       ? 'my name is Greyson and I am the server owner'
       : 'my name is ' + user + ' and I play on this server';
-    document.getElementById('browser-name-intro').innerHTML =
-      'Type a brief description of yourself, including your real life name. This will be viewable in game by using the command <code>/name ' +
-      user.replace(/[<>&"]/g, '') + '</code>. For example, ' + example.replace(/[<>&"]/g, '') + '.';
+    const intro = document.getElementById('browser-name-intro');
+    const command = document.createElement('code');
+    command.textContent = '/name ' + user;
+    intro.replaceChildren(
+      document.createTextNode('Type a brief description of yourself, including your real life name. This will be viewable in game by using the command '),
+      command,
+      document.createTextNode('. For example, ' + example + '.')
+    );
     document.getElementById('browser-name-message').textContent = '';
-    nameDialog.showModal();
+    document.getElementById('browser-name-input').value = existing && typeof existing.description === 'string' ? existing.description : '';
+    document.getElementById('browser-name-save').textContent = existing ? 'Update' : 'Save';
+    if (!nameDialog.open) nameDialog.showModal();
     document.getElementById('browser-name-input').focus();
   }
 
